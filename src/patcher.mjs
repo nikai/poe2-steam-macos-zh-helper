@@ -132,38 +132,33 @@ function isProcessAlive(pid) {
 }
 
 function withGameLock(lockPath, fn) {
-  let acquired = false;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = openSync(lockPath, 'wx', 0o600);
-      try {
-        const payload = Buffer.from(`${JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() })}\n`);
-        writeSync(fd, payload, 0, payload.length, 0);
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-      let holderPid = null;
-      try {
-        const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
-        if (Number.isInteger(parsed?.pid)) holderPid = parsed.pid;
-      } catch {}
-      if (holderPid !== null && !isProcessAlive(holderPid)) {
-        try { unlinkSync(lockPath); } catch {}
-        continue;
-      }
-      const holderInfo = holderPid !== null ? `（PID ${holderPid}）` : '';
-      throw new Error(`另一個補丁程序正在操作此遊戲目錄${holderInfo}，請等待其完成後再試。`);
-    }
-  }
-  if (!acquired) {
-    throw new Error(`無法取得遊戲目錄操作鎖：${lockPath}`);
-  }
+  let fd;
   try {
+    fd = openSync(lockPath, 'wx', 0o600);
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+    let holderPid = null;
+    try {
+      const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (Number.isInteger(parsed?.pid)) holderPid = parsed.pid;
+    } catch {}
+    if (holderPid !== null && !isProcessAlive(holderPid)) {
+      throw new Error(
+        `偵測到異常中斷遺留的鎖檔 ${lockPath}（PID ${holderPid} 已結束）。請確認沒有其他補丁程序在執行後，手動刪除該鎖檔再重試。`,
+      );
+    }
+    const holderInfo = holderPid !== null ? `（PID ${holderPid}）` : '';
+    throw new Error(`另一個補丁程序正在操作此遊戲目錄${holderInfo}，請等待其完成後再試。`);
+  }
+
+  try {
+    try {
+      const payload = Buffer.from(`${JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() })}\n`);
+      writeSync(fd, payload, 0, payload.length, 0);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     return fn();
   } finally {
     try { unlinkSync(lockPath); } catch {}

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -515,17 +516,100 @@ test('concurrent apply or restore on the same gameDir is blocked without corrupt
   }
 });
 
-test('stale lock file from a dead process is reclaimed safely', () => {
+test('stale lock file fails closed across competing independent processes without auto-unlinking', async () => {
   const { outer, gameDir } = createSyntheticSteamGameDir({ steamStateFlags: '4' });
+  const patcherUrl = new URL('../src/patcher.mjs', import.meta.url).href;
+  const workerScript = `
+    import { applyPatch } from ${JSON.stringify(patcherUrl)};
+    try {
+      applyPatch(process.argv[1], { skipRuntimeChecks: true, log: () => {} });
+      process.stdout.write('OK');
+    } catch (err) {
+      process.stderr.write(err.message);
+      process.exitCode = 1;
+    }
+  `;
+
+  function runWorker() {
+    return new Promise(resolve => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript, gameDir], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', d => { stdout += d; });
+      child.stderr.on('data', d => { stderr += d; });
+      child.on('close', code => resolve({ code, stdout, stderr }));
+    });
+  }
+
   try {
-    writeFileSync(
-      join(gameDir, '.poe2-steam-zh.lock'),
-      JSON.stringify({ pid: 999999999, createdAt: '2026-01-01T00:00:00.000Z' }),
-      'utf8',
-    );
-    const res = applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
-    assert.equal(res.alreadyApplied, false);
-    assert.equal(existsSync(join(gameDir, '.poe2-steam-zh.lock')), false);
+    const lockPath = join(gameDir, '.poe2-steam-zh.lock');
+    const stalePayload = JSON.stringify({ pid: 999999999, createdAt: '2026-01-01T00:00:00.000Z' });
+    writeFileSync(lockPath, stalePayload, 'utf8');
+
+    // Two independent processes racing against the same stale lock must both fail closed.
+    const [r1, r2] = await Promise.all([runWorker(), runWorker()]);
+    assert.equal(r1.code, 1);
+    assert.equal(r2.code, 1);
+    assert.match(r1.stderr, /鎖檔/);
+    assert.match(r2.stderr, /鎖檔/);
+    assert.equal(readFileSync(lockPath, 'utf8'), stalePayload, 'Stale lock must remain untouched for manual inspection');
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
+  }
+});
+
+test('two independent processes racing to apply on an unlocked gameDir never both enter critical section', async () => {
+  const initialConfig = '\ufeff[LANGUAGE]\r\nlanguage=en\r\n';
+  const { outer, gameDir } = createSyntheticSteamGameDir({ initialConfig, steamStateFlags: '4' });
+  const patcherUrl = new URL('../src/patcher.mjs', import.meta.url).href;
+  const workerScript = `
+    import { applyPatch } from ${JSON.stringify(patcherUrl)};
+    try {
+      const res = applyPatch(process.argv[1], {
+        skipRuntimeChecks: true,
+        log: () => {},
+        _testHooks: {
+          beforeIndexCommit: () => {
+            const end = Date.now() + 250;
+            while (Date.now() < end) {}
+          },
+        },
+      });
+      process.stdout.write(res.alreadyApplied ? 'ALREADY' : 'APPLIED');
+    } catch (err) {
+      process.stderr.write(err.message);
+      process.exitCode = 1;
+    }
+  `;
+
+  function runWorker() {
+    return new Promise(resolve => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript, gameDir], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', d => { stdout += d; });
+      child.stderr.on('data', d => { stderr += d; });
+      child.on('close', code => resolve({ code, stdout, stderr }));
+    });
+  }
+
+  try {
+    const [r1, r2] = await Promise.all([runWorker(), runWorker()]);
+    const appliedCount = [r1, r2].filter(r => r.code === 0 && r.stdout === 'APPLIED').length;
+    const blockedOrAlready = [r1, r2].filter(
+      r => (r.code === 1 && /另一個補丁程序正在操作/.test(r.stderr)) || (r.code === 0 && r.stdout === 'ALREADY'),
+    ).length;
+    assert.equal(appliedCount, 1, `Expected exactly one worker to apply, got ${JSON.stringify([r1, r2])}`);
+    assert.equal(blockedOrAlready, 1, `Expected the second worker to be blocked or idempotent, got ${JSON.stringify([r1, r2])}`);
+
+    // Restore must still recover the original en language cleanly.
+    const restoreRes = restorePatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+    assert.equal(restoreRes.indexAction, 'restored');
+    assert.equal(readFileSync(join(gameDir, 'Preferences/poe2_production_Config.ini'), 'utf8'), initialConfig);
   } finally {
     rmSync(outer, { recursive: true, force: true });
   }
