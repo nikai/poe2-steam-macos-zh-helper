@@ -1,0 +1,22 @@
+{
+  "name": "poe2-steam-macos-zh-helper",
+  "version": "0.1.0",
+  "description": "Reversible Traditional Chinese localization patcher for Path of Exile 2 (Steam macOS International edition) reusing built-in official Bundles2 translations.",
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "poe2-steam-zh": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node ./src/cli.mjs check",
+    "apply": "node ./src/cli.mjs apply",
+    "restore": "node ./src/cli.mjs restore"
+  },
+  "dependencies": {
+    "ooz-wasm": "2.0.0"
+  }
+}
