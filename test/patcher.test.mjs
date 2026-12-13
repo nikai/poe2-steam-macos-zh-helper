@@ -39,7 +39,11 @@ function buildPathBlock(paths) {
   return Buffer.concat(parts);
 }
 
-function createSyntheticSteamGameDir({ initialConfig = '\ufeff[DISPLAY]\r\nfullscreen=true\r\n', steamStateFlags = null } = {}) {
+function createSyntheticSteamGameDir({
+  initialConfig = '\ufeff[DISPLAY]\r\nfullscreen=true\r\n',
+  steamStateFlags = null,
+  japaneseCsdText = '最大ライフ +{0}',
+} = {}) {
   const outer = mkdtempSync(join(tmpdir(), 'poe2-steam-fixture-'));
   const steamAppsDir = join(outer, 'steamapps');
   const root = join(steamAppsDir, 'common', 'Path of Exile 2');
@@ -102,7 +106,7 @@ function createSyntheticSteamGameDir({ initialConfig = '\ufeff[DISPLAY]\r\nfulls
             '\t\t# "+{0} to maximum Life"',
             '\tlang "Japanese"',
             '\t1',
-            '\t\t# "最大ライフ +{0}"',
+            `\t\t# "${japaneseCsdText}"`,
             '\tlang "Traditional Chinese"',
             '\t1',
             '\t\t# "最大生命 +{0}"',
@@ -463,5 +467,99 @@ test('restorePatch refuses to delete overlay when unknown _.index.bin still refe
     } finally {
       rmSync(outer, { recursive: true, force: true });
     }
+  }
+});
+
+test('concurrent apply or restore on the same gameDir is blocked without corrupting original language snapshot', () => {
+  const initialConfig = '\ufeff[LANGUAGE]\r\nlanguage=en\r\n';
+  const { outer, gameDir } = createSyntheticSteamGameDir({ initialConfig, steamStateFlags: '4' });
+  try {
+    const indexPath = join(gameDir, 'Bundles2/_.index.bin');
+    const configPath = join(gameDir, 'Preferences/poe2_production_Config.ini');
+    const origIndexSha = sha256File(indexPath);
+
+    let concurrentApplyBlocked = false;
+    let concurrentRestoreBlocked = false;
+
+    const applyRes = applyPatch(gameDir, {
+      skipRuntimeChecks: true,
+      log: () => {},
+      _testHooks: {
+        beforeIndexCommit: () => {
+          assert.throws(
+            () => applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} }),
+            /另一個補丁程序正在操作/,
+          );
+          concurrentApplyBlocked = true;
+          assert.throws(
+            () => restorePatch(gameDir, { skipRuntimeChecks: true, log: () => {} }),
+            /另一個補丁程序正在操作/,
+          );
+          concurrentRestoreBlocked = true;
+        },
+      },
+    });
+
+    assert.equal(concurrentApplyBlocked, true);
+    assert.equal(concurrentRestoreBlocked, true);
+    assert.equal(applyRes.state.configLanguageBefore.previousValue, 'en');
+    assert.equal(existsSync(join(gameDir, '.poe2-steam-zh.lock')), false);
+
+    // Restore still recovers original en language and original index cleanly
+    const restoreRes = restorePatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+    assert.equal(restoreRes.indexAction, 'restored');
+    assert.equal(sha256File(indexPath), origIndexSha);
+    assert.equal(readFileSync(configPath, 'utf8'), initialConfig);
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
+  }
+});
+
+test('stale lock file from a dead process is reclaimed safely', () => {
+  const { outer, gameDir } = createSyntheticSteamGameDir({ steamStateFlags: '4' });
+  try {
+    writeFileSync(
+      join(gameDir, '.poe2-steam-zh.lock'),
+      JSON.stringify({ pid: 999999999, createdAt: '2026-01-01T00:00:00.000Z' }),
+      'utf8',
+    );
+    const res = applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+    assert.equal(res.alreadyApplied, false);
+    assert.equal(existsSync(join(gameDir, '.poe2-steam-zh.lock')), false);
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
+  }
+});
+
+test('zero-CSD-change apply (no overlay bundle) passes status, idempotent re-apply, and restore', () => {
+  const initialConfig = '\ufeff[DISPLAY]\r\nfullscreen=true\r\n';
+  const { outer, gameDir } = createSyntheticSteamGameDir({
+    initialConfig,
+    steamStateFlags: '4',
+    japaneseCsdText: '最大生命 +{0}', // Already identical to Traditional Chinese -> descriptionChanges === 0
+  });
+  try {
+    const indexPath = join(gameDir, 'Bundles2/_.index.bin');
+    const configPath = join(gameDir, 'Preferences/poe2_production_Config.ini');
+    const origIndexSha = sha256File(indexPath);
+
+    const firstApply = applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+    assert.equal(firstApply.alreadyApplied, false);
+    assert.equal(firstApply.state.overlayBundleName, null);
+    assert.equal(firstApply.state.overlaySha256, null);
+    assert.equal(existsSync(join(gameDir, 'Bundles2/_poe2_zh_hant/patch.bundle.bin')), false);
+
+    const status = checkStatus(gameDir, { dryRun: false, readVersion: false });
+    assert.equal(status.status, 'patched');
+
+    const secondApply = applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+    assert.equal(secondApply.alreadyApplied, true);
+
+    const restoreRes = restorePatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+    assert.equal(restoreRes.indexAction, 'restored');
+    assert.equal(sha256File(indexPath), origIndexSha);
+    assert.equal(readFileSync(configPath, 'utf8'), initialConfig);
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
   }
 });

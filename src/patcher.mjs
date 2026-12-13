@@ -1,13 +1,17 @@
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
   unlinkSync,
+  writeSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import { decodeBundle, encodeRawBundle, parseBundleHeader } from './bundle.mjs';
@@ -40,6 +44,7 @@ export const TARGET_LANGUAGE_CODE = 'ja-JP';
 export const OVERLAY_DIR_NAME = '_poe2_zh_hant';
 export const OVERLAY_BUNDLE_NAME = `${OVERLAY_DIR_NAME}/patch`;
 export const BACKUP_DIR_NAME = '.poe2-steam-zh-backup';
+export const LOCK_FILE_NAME = '.poe2-steam-zh.lock';
 export const INDEX_FILE_NAME = '_.index.bin';
 export const UI_SETTINGS_JA = 'metadata/ui/uisettings.japanese.xml';
 export const UI_SETTINGS_ZH = 'metadata/ui/uisettings.traditional chinese.xml';
@@ -96,6 +101,7 @@ export function resolveGamePaths(gameDirInput = DEFAULT_STEAM_GAME_DIR) {
   const backupDir = join(gameDir, BACKUP_DIR_NAME);
   const backupIndexPath = join(backupDir, `${INDEX_FILE_NAME}.orig`);
   const statePath = join(backupDir, 'state.json');
+  const lockPath = join(gameDir, LOCK_FILE_NAME);
   const configIniPath = join(gameDir, 'Preferences', 'poe2_production_Config.ini');
 
   if (!existsSync(indexPath)) {
@@ -110,8 +116,65 @@ export function resolveGamePaths(gameDirInput = DEFAULT_STEAM_GAME_DIR) {
     backupDir,
     backupIndexPath,
     statePath,
+    lockPath,
     configIniPath,
   };
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== 'ESRCH';
+  }
+}
+
+function withGameLock(lockPath, fn) {
+  let acquired = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        const payload = Buffer.from(`${JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() })}\n`);
+        writeSync(fd, payload, 0, payload.length, 0);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      let holderPid = null;
+      try {
+        const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
+        if (Number.isInteger(parsed?.pid)) holderPid = parsed.pid;
+      } catch {}
+      if (holderPid !== null && !isProcessAlive(holderPid)) {
+        try { unlinkSync(lockPath); } catch {}
+        continue;
+      }
+      const holderInfo = holderPid !== null ? `（PID ${holderPid}）` : '';
+      throw new Error(`另一個補丁程序正在操作此遊戲目錄${holderInfo}，請等待其完成後再試。`);
+    }
+  }
+  if (!acquired) {
+    throw new Error(`無法取得遊戲目錄操作鎖：${lockPath}`);
+  }
+  try {
+    return fn();
+  } finally {
+    try { unlinkSync(lockPath); } catch {}
+  }
+}
+
+function isOverlayValid(paths, state) {
+  if (!state.overlayBundleName) {
+    return true;
+  }
+  return existsSync(paths.overlayBundlePath) && sha256File(paths.overlayBundlePath) === state.overlaySha256;
 }
 
 export function readState(statePath) {
@@ -338,8 +401,7 @@ export function checkStatus(gameDirInput = DEFAULT_STEAM_GAME_DIR, { dryRun = fa
   let status = 'unpatched';
   if (state) {
     if (currentIndexSha256 === state.patchedIndexSha256) {
-      const overlayValid = overlayExists && sha256File(paths.overlayBundlePath) === state.overlaySha256;
-      status = overlayValid ? 'patched' : 'patched-missing-overlay';
+      status = isOverlayValid(paths, state) ? 'patched' : 'patched-missing-overlay';
     } else if (currentIndexSha256 === state.originalIndexSha256) {
       status = 'unpatched';
     } else {
@@ -393,201 +455,204 @@ export function applyPatch(
     throw new Error('此工具僅支援 macOS Steam 版 Path of Exile 2');
   }
   const paths = resolveGamePaths(gameDirInput);
-  if (!skipRuntimeChecks) {
-    assertGameNotRunning(paths.gameDir);
-  }
-  assertSteamNotUpdating(paths.gameDir);
-
-  const appVersion = skipRuntimeChecks ? 'test' : readAppVersion(paths.gameDir);
-  const steamManifest = readSteamManifest(paths.gameDir);
-  const initialRevision = fileRevision(paths.indexPath);
-  const originalBuffer = readFileSync(paths.indexPath);
-  const originalIndexSha256 = sha256Buffer(originalBuffer);
-  const existingState = readState(paths.statePath);
-  const existingStateRaw = existingState ? readFileSync(paths.statePath, 'utf8') : null;
-
-  if (existingState && originalIndexSha256 === existingState.patchedIndexSha256) {
-    const overlayValid =
-      existsSync(paths.overlayBundlePath) &&
-      sha256File(paths.overlayBundlePath) === existingState.overlaySha256;
-    if (overlayValid) {
-      const currentConfig = readConfigLanguageState(paths.configIniPath);
-      if (currentConfig.value !== TARGET_LANGUAGE_CODE) {
-        setConfigLanguage(paths.configIniPath, TARGET_LANGUAGE_CODE);
-      }
-      if (existingState.commitState !== 'committed') {
-        const finalizedState = { ...existingState, commitState: 'committed' };
-        writeFileAtomicSync(paths.statePath, `${JSON.stringify(finalizedState, null, 2)}\n`);
-        log(`已補完先前中斷的套用狀態（PoE 2 ${appVersion}）。`);
-        if (launch) launchSteamGame();
-        return { alreadyApplied: true, appVersion, state: finalizedState };
-      }
-      log(`目前 Steam 版 PoE 2 (${appVersion}) 已套用繁中補丁，無需重複修改。`);
-      if (launch) launchSteamGame();
-      return { alreadyApplied: true, appVersion, state: existingState };
-    }
-    throw new Error('偵測到已套用補丁的索引但缺少對應疊加封包，請先執行 restore 還原後再重新套用。');
-  }
-
-  log(`正在解析 Steam Bundles2 索引（版本 ${appVersion}）...`);
-  const index = parseIndexFile(originalBuffer);
-  if (index.bundles.some(b => b.name === OVERLAY_BUNDLE_NAME)) {
-    throw new Error(
-      '目前的 _.index.bin 已含補丁疊加紀錄，但找不到相符的備份狀態。請先在 Steam 驗證遊戲檔案完整性後再執行。',
-    );
-  }
-
-  const plan = planIndexPatch(paths.bundlesDir, index, { mutate: true });
-  log(
-    `已配對 ${plan.tables} 張繁中文字表、${plan.images} 個圖片資源、${plan.uiSettings} 份繁中 UI 字体設定，以及 ${plan.descriptionChanges}/${plan.descriptions} 個 .csd 說明檔（${plan.localizedSegments} 段官方繁中）。`,
-  );
-  if (plan.skipped.length > 0) {
-    log(`已略過結構不相容的文字表 (${plan.skipped.length})：${plan.skipped.join(', ')}`);
-  }
-
-  // Preserve the original pre-first-patch language snapshot when re-applying after a Steam update.
-  const plannedConfig = planConfigLanguageChange(paths.configIniPath, TARGET_LANGUAGE_CODE);
-  const configLanguageBefore = existingState?.configLanguageBefore ?? plannedConfig.snapshot;
-
-  // 1. Save verified backup of the original _.index.bin before touching anything.
-  mkdirSync(paths.backupDir, { recursive: true });
-  writeFileAtomicSync(paths.backupIndexPath, originalBuffer);
-  const backupSha = sha256File(paths.backupIndexPath);
-  if (backupSha !== originalIndexSha256) {
-    throw new Error('原版 _.index.bin 備份校驗失敗');
-  }
-
-  // 2. Build and write single overlay bundle for all modified .csd files.
-  let overlaySha256 = null;
-  let overlayFileSize = 0;
-  if (plan.overlayItems.length > 0) {
-    const overlaySegments = encodeRawBundle(
-      plan.overlayItems.map(item => item.data),
-      {
-        chunkSize: index.header.chunkSize,
-        compressor: index.header.compressor,
-        unk10: index.header.unk10,
-        codec: index.codec,
-      },
-    );
-    mkdirSync(paths.overlayDir, { recursive: true });
-    writeFileAtomicSync(paths.overlayBundlePath, overlaySegments);
-    const writtenOverlay = readFileSync(paths.overlayBundlePath);
-    const parsedOverlayHeader = parseBundleHeader(writtenOverlay);
-    if (parsedOverlayHeader.uncompressedSize !== plan.overlayTotalBytes) {
-      throw new Error('疊加封包讀回大小不符');
-    }
-    overlaySha256 = sha256Buffer(writtenOverlay);
-    overlayFileSize = writtenOverlay.length;
-
-    const overlayBundleIndex = index.bundles.length;
-    index.bundles.push({ name: OVERLAY_BUNDLE_NAME, size: plan.overlayTotalBytes });
-    for (const item of plan.overlayItems) {
-      writeFileEntryLocation(index, item.cursor, overlayBundleIndex, item.offset, item.data.length);
-    }
-  }
-
-  // 3. Serialize & encode new _.index.bin into a staged temp file and verify read-back.
-  const indexPayloadParts = serializeIndexParts(index);
-  const encodedIndexSegments = encodeRawBundle(indexPayloadParts, {
-    chunkSize: index.header.chunkSize,
-    compressor: index.header.compressor,
-    unk10: index.header.unk10,
-    codec: index.codec,
-  });
-
-  const stagedIndexPath = join(paths.bundlesDir, `.poe2-zh-index-${process.pid}-${Date.now()}.tmp`);
-  let state;
-  let indexCommitted = false;
-  try {
-    writeFileAtomicSync(stagedIndexPath, encodedIndexSegments);
-    const stagedBuffer = readFileSync(stagedIndexPath);
-    const patchedIndexSha256 = sha256Buffer(stagedBuffer);
-    const patchedIndexSize = stagedBuffer.length;
-
-    log('正在讀回驗證新版 _.index.bin 與疊加封包...');
-    const verifiedIndex = parseIndexFile(stagedBuffer);
-    const verifiedPlan = planIndexPatch(paths.bundlesDir, verifiedIndex, { mutate: false });
-    if (
-      verifiedPlan.redirects !== 0 ||
-      verifiedPlan.descriptionChanges !== 0 ||
-      verifiedPlan.tables !== plan.tables ||
-      verifiedPlan.images !== plan.images ||
-      verifiedPlan.uiSettings !== plan.uiSettings ||
-      verifiedPlan.descriptions !== plan.descriptions ||
-      verifiedPlan.localizedSegments !== plan.localizedSegments ||
-      verifiedPlan.skipped.join('\n') !== plan.skipped.join('\n')
-    ) {
-      throw new Error('新版 _.index.bin 讀回驗證未通過，已中止套用（原版檔案未更動）。');
-    }
-
-    // 4. Persist recovery state BEFORE swapping _.index.bin or modifying Config.ini.
-    state = {
-      format: 1,
-      commitState: 'pending',
-      createdAt: new Date().toISOString(),
-      appVersion,
-      steamBuildId: steamManifest?.buildId ?? null,
-      targetLocaleSlot: TARGET_LOCALE_SLOT,
-      targetLanguageCode: TARGET_LANGUAGE_CODE,
-      originalIndexSha256,
-      originalIndexSize: originalBuffer.length,
-      patchedIndexSha256,
-      patchedIndexSize,
-      overlayBundleName: plan.overlayItems.length > 0 ? OVERLAY_BUNDLE_NAME : null,
-      overlaySha256,
-      overlayFileSize,
-      stats: {
-        tables: plan.tables,
-        images: plan.images,
-        uiSettings: plan.uiSettings,
-        descriptions: plan.descriptions,
-        descriptionChanges: plan.descriptionChanges,
-        localizedSegments: plan.localizedSegments,
-        insertedSegments: plan.insertedSegments,
-        fallbackSegments: plan.fallbackSegments,
-        unmatched: plan.unmatched,
-        skipped: plan.skipped,
-      },
-      configLanguageBefore,
-    };
-    writeFileAtomicSync(paths.statePath, `${JSON.stringify(state, null, 2)}\n`);
-
-    // 5. Final race checks immediately before single atomic rename of already-staged index.
-    _testHooks?.beforeIndexCommit?.();
+  const result = withGameLock(paths.lockPath, () => {
     if (!skipRuntimeChecks) {
       assertGameNotRunning(paths.gameDir);
     }
     assertSteamNotUpdating(paths.gameDir);
-    assertFileUnchanged(paths.indexPath, initialRevision);
-    renameSync(stagedIndexPath, paths.indexPath);
-    indexCommitted = true;
 
-    if (sha256File(paths.indexPath) !== patchedIndexSha256) {
-      throw new Error('寫入 _.index.bin 後校驗不符');
-    }
-  } catch (error) {
-    if (!indexCommitted && existingStateRaw !== null) {
-      try { writeFileAtomicSync(paths.statePath, existingStateRaw); } catch {}
-    }
-    throw error;
-  } finally {
-    if (existsSync(stagedIndexPath)) {
-      try { unlinkSync(stagedIndexPath); } catch {}
-    }
-  }
+    const appVersion = skipRuntimeChecks ? 'test' : readAppVersion(paths.gameDir);
+    const steamManifest = readSteamManifest(paths.gameDir);
+    const initialRevision = fileRevision(paths.indexPath);
+    const originalBuffer = readFileSync(paths.indexPath);
+    const originalIndexSha256 = sha256Buffer(originalBuffer);
+    const existingState = readState(paths.statePath);
+    const existingStateRaw = existingState ? readFileSync(paths.statePath, 'utf8') : null;
 
-  // 6. Switch Preferences/poe2_production_Config.ini to ja-JP and finalize state.
-  _testHooks?.afterIndexCommit?.();
-  writeFileAtomicSync(paths.configIniPath, plannedConfig.content);
-  _testHooks?.beforeStateFinalize?.();
-  state = { ...state, commitState: 'committed' };
-  writeFileAtomicSync(paths.statePath, `${JSON.stringify(state, null, 2)}\n`);
+    if (existingState && originalIndexSha256 === existingState.patchedIndexSha256) {
+      if (isOverlayValid(paths, existingState)) {
+        const currentConfig = readConfigLanguageState(paths.configIniPath);
+        if (currentConfig.value !== TARGET_LANGUAGE_CODE) {
+          setConfigLanguage(paths.configIniPath, TARGET_LANGUAGE_CODE);
+        }
+        if (existingState.commitState !== 'committed') {
+          const finalizedState = { ...existingState, commitState: 'committed' };
+          writeFileAtomicSync(paths.statePath, `${JSON.stringify(finalizedState, null, 2)}\n`);
+          log(`已補完先前中斷的套用狀態（PoE 2 ${appVersion}）。`);
+          return { alreadyApplied: true, appVersion, state: finalizedState };
+        }
+        log(`目前 Steam 版 PoE 2 (${appVersion}) 已套用繁中補丁，無需重複修改。`);
+        return { alreadyApplied: true, appVersion, state: existingState };
+      }
+      throw new Error('偵測到已套用補丁的索引但缺少對應疊加封包，請先執行 restore 還原後再重新套用。');
+    }
 
-  log(`繁中補丁套用完成！原版索引已備份至 ${paths.backupIndexPath}`);
-  log(`語言設定已切換為 ${TARGET_LANGUAGE_CODE}，從 Steam 啟動即可顯示繁體中文。`);
+    log(`正在解析 Steam Bundles2 索引（版本 ${appVersion}）...`);
+    const index = parseIndexFile(originalBuffer);
+    if (index.bundles.some(b => b.name === OVERLAY_BUNDLE_NAME)) {
+      throw new Error(
+        '目前的 _.index.bin 已含補丁疊加紀錄，但找不到相符的備份狀態。請先在 Steam 驗證遊戲檔案完整性後再執行。',
+      );
+    }
+
+    const plan = planIndexPatch(paths.bundlesDir, index, { mutate: true });
+    log(
+      `已配對 ${plan.tables} 張繁中文字表、${plan.images} 個圖片資源、${plan.uiSettings} 份繁中 UI 字体設定，以及 ${plan.descriptionChanges}/${plan.descriptions} 個 .csd 說明檔（${plan.localizedSegments} 段官方繁中）。`,
+    );
+    if (plan.skipped.length > 0) {
+      log(`已略過結構不相容的文字表 (${plan.skipped.length})：${plan.skipped.join(', ')}`);
+    }
+
+    // Preserve the original pre-first-patch language snapshot when re-applying after a Steam update.
+    const plannedConfig = planConfigLanguageChange(paths.configIniPath, TARGET_LANGUAGE_CODE);
+    const configLanguageBefore = existingState?.configLanguageBefore ?? plannedConfig.snapshot;
+
+    // 1. Save verified backup of the original _.index.bin before touching anything.
+    mkdirSync(paths.backupDir, { recursive: true });
+    writeFileAtomicSync(paths.backupIndexPath, originalBuffer);
+    const backupSha = sha256File(paths.backupIndexPath);
+    if (backupSha !== originalIndexSha256) {
+      throw new Error('原版 _.index.bin 備份校驗失敗');
+    }
+
+    // 2. Build and write single overlay bundle for all modified .csd files.
+    let overlaySha256 = null;
+    let overlayFileSize = 0;
+    if (plan.overlayItems.length > 0) {
+      const overlaySegments = encodeRawBundle(
+        plan.overlayItems.map(item => item.data),
+        {
+          chunkSize: index.header.chunkSize,
+          compressor: index.header.compressor,
+          unk10: index.header.unk10,
+          codec: index.codec,
+        },
+      );
+      mkdirSync(paths.overlayDir, { recursive: true });
+      writeFileAtomicSync(paths.overlayBundlePath, overlaySegments);
+      const writtenOverlay = readFileSync(paths.overlayBundlePath);
+      const parsedOverlayHeader = parseBundleHeader(writtenOverlay);
+      if (parsedOverlayHeader.uncompressedSize !== plan.overlayTotalBytes) {
+        throw new Error('疊加封包讀回大小不符');
+      }
+      overlaySha256 = sha256Buffer(writtenOverlay);
+      overlayFileSize = writtenOverlay.length;
+
+      const overlayBundleIndex = index.bundles.length;
+      index.bundles.push({ name: OVERLAY_BUNDLE_NAME, size: plan.overlayTotalBytes });
+      for (const item of plan.overlayItems) {
+        writeFileEntryLocation(index, item.cursor, overlayBundleIndex, item.offset, item.data.length);
+      }
+    }
+
+    // 3. Serialize & encode new _.index.bin into a staged temp file and verify read-back.
+    const indexPayloadParts = serializeIndexParts(index);
+    const encodedIndexSegments = encodeRawBundle(indexPayloadParts, {
+      chunkSize: index.header.chunkSize,
+      compressor: index.header.compressor,
+      unk10: index.header.unk10,
+      codec: index.codec,
+    });
+
+    const stagedIndexPath = join(paths.bundlesDir, `.poe2-zh-index-${process.pid}-${Date.now()}.tmp`);
+    let state;
+    let indexCommitted = false;
+    try {
+      writeFileAtomicSync(stagedIndexPath, encodedIndexSegments);
+      const stagedBuffer = readFileSync(stagedIndexPath);
+      const patchedIndexSha256 = sha256Buffer(stagedBuffer);
+      const patchedIndexSize = stagedBuffer.length;
+
+      log('正在讀回驗證新版 _.index.bin 與疊加封包...');
+      const verifiedIndex = parseIndexFile(stagedBuffer);
+      const verifiedPlan = planIndexPatch(paths.bundlesDir, verifiedIndex, { mutate: false });
+      if (
+        verifiedPlan.redirects !== 0 ||
+        verifiedPlan.descriptionChanges !== 0 ||
+        verifiedPlan.tables !== plan.tables ||
+        verifiedPlan.images !== plan.images ||
+        verifiedPlan.uiSettings !== plan.uiSettings ||
+        verifiedPlan.descriptions !== plan.descriptions ||
+        verifiedPlan.localizedSegments !== plan.localizedSegments ||
+        verifiedPlan.skipped.join('\n') !== plan.skipped.join('\n')
+      ) {
+        throw new Error('新版 _.index.bin 讀回驗證未通過，已中止套用（原版檔案未更動）。');
+      }
+
+      // 4. Persist recovery state BEFORE swapping _.index.bin or modifying Config.ini.
+      state = {
+        format: 1,
+        commitState: 'pending',
+        createdAt: new Date().toISOString(),
+        appVersion,
+        steamBuildId: steamManifest?.buildId ?? null,
+        targetLocaleSlot: TARGET_LOCALE_SLOT,
+        targetLanguageCode: TARGET_LANGUAGE_CODE,
+        originalIndexSha256,
+        originalIndexSize: originalBuffer.length,
+        patchedIndexSha256,
+        patchedIndexSize,
+        overlayBundleName: plan.overlayItems.length > 0 ? OVERLAY_BUNDLE_NAME : null,
+        overlaySha256,
+        overlayFileSize,
+        stats: {
+          tables: plan.tables,
+          images: plan.images,
+          uiSettings: plan.uiSettings,
+          descriptions: plan.descriptions,
+          descriptionChanges: plan.descriptionChanges,
+          localizedSegments: plan.localizedSegments,
+          insertedSegments: plan.insertedSegments,
+          fallbackSegments: plan.fallbackSegments,
+          unmatched: plan.unmatched,
+          skipped: plan.skipped,
+        },
+        configLanguageBefore,
+      };
+      writeFileAtomicSync(paths.statePath, `${JSON.stringify(state, null, 2)}\n`);
+
+      // 5. Final race checks immediately before single atomic rename of already-staged index.
+      _testHooks?.beforeIndexCommit?.();
+      if (!skipRuntimeChecks) {
+        assertGameNotRunning(paths.gameDir);
+      }
+      assertSteamNotUpdating(paths.gameDir);
+      assertFileUnchanged(paths.indexPath, initialRevision);
+      renameSync(stagedIndexPath, paths.indexPath);
+      indexCommitted = true;
+
+      if (sha256File(paths.indexPath) !== patchedIndexSha256) {
+        throw new Error('寫入 _.index.bin 後校驗不符');
+      }
+    } catch (error) {
+      if (!indexCommitted && existingStateRaw !== null) {
+        try { writeFileAtomicSync(paths.statePath, existingStateRaw); } catch {}
+      }
+      throw error;
+    } finally {
+      if (existsSync(stagedIndexPath)) {
+        try { unlinkSync(stagedIndexPath); } catch {}
+      }
+    }
+
+    if (plan.overlayItems.length === 0 && existsSync(paths.overlayDir)) {
+      rmSync(paths.overlayDir, { recursive: true, force: true });
+    }
+
+    // 6. Switch Preferences/poe2_production_Config.ini to ja-JP and finalize state.
+    _testHooks?.afterIndexCommit?.();
+    writeFileAtomicSync(paths.configIniPath, plannedConfig.content);
+    _testHooks?.beforeStateFinalize?.();
+    state = { ...state, commitState: 'committed' };
+    writeFileAtomicSync(paths.statePath, `${JSON.stringify(state, null, 2)}\n`);
+
+    log(`繁中補丁套用完成！原版索引已備份至 ${paths.backupIndexPath}`);
+    log(`語言設定已切換為 ${TARGET_LANGUAGE_CODE}，從 Steam 啟動即可顯示繁體中文。`);
+    return { alreadyApplied: false, appVersion, state };
+  });
+
   if (launch) launchSteamGame();
-  return { alreadyApplied: false, appVersion, state };
+  return result;
 }
 
 export function restorePatch(
@@ -598,88 +663,92 @@ export function restorePatch(
     throw new Error('此工具僅支援 macOS Steam 版 Path of Exile 2');
   }
   const paths = resolveGamePaths(gameDirInput);
-  if (!skipRuntimeChecks) {
-    assertGameNotRunning(paths.gameDir);
-  }
-  assertSteamNotUpdating(paths.gameDir);
-
-  const state = readState(paths.statePath);
-  if (!state) {
-    throw new Error(`找不到補丁備份紀錄（${paths.statePath}）。若需要重置，請使用 Steam「驗證遊戲檔案完整性」。`);
-  }
-
-  const initialRevision = fileRevision(paths.indexPath);
-  const currentIndexBuffer = readFileSync(paths.indexPath);
-  const currentIndexSha256 = sha256Buffer(currentIndexBuffer);
-  let indexAction = 'unchanged';
-
-  if (currentIndexSha256 === state.patchedIndexSha256) {
-    if (!existsSync(paths.backupIndexPath)) {
-      throw new Error(`找不到原版索引備份檔：${paths.backupIndexPath}`);
+  const result = withGameLock(paths.lockPath, () => {
+    if (!skipRuntimeChecks) {
+      assertGameNotRunning(paths.gameDir);
     }
-    const backupBuffer = readFileSync(paths.backupIndexPath);
-    const backupSha = sha256Buffer(backupBuffer);
-    if (backupSha !== state.originalIndexSha256) {
-      throw new Error('原版索引備份檔校驗不符，已停止還原以避免覆蓋損毀資料。');
+    assertSteamNotUpdating(paths.gameDir);
+
+    const state = readState(paths.statePath);
+    if (!state) {
+      throw new Error(`找不到補丁備份紀錄（${paths.statePath}）。若需要重置，請使用 Steam「驗證遊戲檔案完整性」。`);
     }
 
-    const stagedRestorePath = join(paths.bundlesDir, `.poe2-zh-restore-${process.pid}-${Date.now()}.tmp`);
-    try {
-      writeFileAtomicSync(stagedRestorePath, backupBuffer);
-      if (sha256File(stagedRestorePath) !== state.originalIndexSha256) {
-        throw new Error('還原暫存檔校驗不符');
+    const initialRevision = fileRevision(paths.indexPath);
+    const currentIndexBuffer = readFileSync(paths.indexPath);
+    const currentIndexSha256 = sha256Buffer(currentIndexBuffer);
+    let indexAction = 'unchanged';
+
+    if (currentIndexSha256 === state.patchedIndexSha256) {
+      if (!existsSync(paths.backupIndexPath)) {
+        throw new Error(`找不到原版索引備份檔：${paths.backupIndexPath}`);
       }
-      _testHooks?.beforeRestoreCommit?.();
-      if (!skipRuntimeChecks) {
-        assertGameNotRunning(paths.gameDir);
+      const backupBuffer = readFileSync(paths.backupIndexPath);
+      const backupSha = sha256Buffer(backupBuffer);
+      if (backupSha !== state.originalIndexSha256) {
+        throw new Error('原版索引備份檔校驗不符，已停止還原以避免覆蓋損毀資料。');
       }
-      assertSteamNotUpdating(paths.gameDir);
-      assertFileUnchanged(paths.indexPath, initialRevision);
-      renameSync(stagedRestorePath, paths.indexPath);
-      if (sha256File(paths.indexPath) !== state.originalIndexSha256) {
-        throw new Error('還原 _.index.bin 後校驗不符');
+
+      const stagedRestorePath = join(paths.bundlesDir, `.poe2-zh-restore-${process.pid}-${Date.now()}.tmp`);
+      try {
+        writeFileAtomicSync(stagedRestorePath, backupBuffer);
+        if (sha256File(stagedRestorePath) !== state.originalIndexSha256) {
+          throw new Error('還原暫存檔校驗不符');
+        }
+        _testHooks?.beforeRestoreCommit?.();
+        if (!skipRuntimeChecks) {
+          assertGameNotRunning(paths.gameDir);
+        }
+        assertSteamNotUpdating(paths.gameDir);
+        assertFileUnchanged(paths.indexPath, initialRevision);
+        renameSync(stagedRestorePath, paths.indexPath);
+        if (sha256File(paths.indexPath) !== state.originalIndexSha256) {
+          throw new Error('還原 _.index.bin 後校驗不符');
+        }
+      } finally {
+        if (existsSync(stagedRestorePath)) {
+          try { unlinkSync(stagedRestorePath); } catch {}
+        }
       }
-    } finally {
-      if (existsSync(stagedRestorePath)) {
-        try { unlinkSync(stagedRestorePath); } catch {}
+
+      indexAction = 'restored';
+      log('已逐字節還原原版 Bundles2/_.index.bin。');
+    } else if (currentIndexSha256 === state.originalIndexSha256) {
+      indexAction = 'already-original';
+      log('Bundles2/_.index.bin 已是原版內容，略過覆蓋。');
+    } else {
+      let parsedCurrent;
+      try {
+        parsedCurrent = parseIndexFile(currentIndexBuffer);
+      } catch {
+        throw new Error(
+          '目前的 _.index.bin 無法解析且與備份紀錄不符，為避免破壞遊戲檔案，已保留疊加封包與備份。請使用 Steam「驗證遊戲檔案完整性」。',
+        );
       }
+      if (parsedCurrent.bundles.some(b => b.name === OVERLAY_BUNDLE_NAME)) {
+        throw new Error(
+          '目前的 _.index.bin 雜湊與備份紀錄不符，但仍引用補丁疊加封包，無法安全自動清理。已保留現有檔案與備份，請使用 Steam「驗證遊戲檔案完整性」。',
+        );
+      }
+      indexAction = 'kept-newer-steam-index';
+      log('偵測到 Steam 已更新或重驗過 Bundles2/_.index.bin，保留新版索引不予回退，僅清理殘留疊加封包與語言設定。');
     }
 
-    indexAction = 'restored';
-    log('已逐字節還原原版 Bundles2/_.index.bin。');
-  } else if (currentIndexSha256 === state.originalIndexSha256) {
-    indexAction = 'already-original';
-    log('Bundles2/_.index.bin 已是原版內容，略過覆蓋。');
-  } else {
-    let parsedCurrent;
-    try {
-      parsedCurrent = parseIndexFile(currentIndexBuffer);
-    } catch {
-      throw new Error(
-        '目前的 _.index.bin 無法解析且與備份紀錄不符，為避免破壞遊戲檔案，已保留疊加封包與備份。請使用 Steam「驗證遊戲檔案完整性」。',
-      );
+    if (existsSync(paths.overlayDir)) {
+      rmSync(paths.overlayDir, { recursive: true, force: true });
+      log(`已移除疊加封包目錄 ${paths.overlayDir}`);
     }
-    if (parsedCurrent.bundles.some(b => b.name === OVERLAY_BUNDLE_NAME)) {
-      throw new Error(
-        '目前的 _.index.bin 雜湊與備份紀錄不符，但仍引用補丁疊加封包，無法安全自動清理。已保留現有檔案與備份，請使用 Steam「驗證遊戲檔案完整性」。',
-      );
+
+    const configRestored = restoreConfigLanguage(paths.configIniPath, state.configLanguageBefore);
+    if (configRestored) {
+      log('已還原 Preferences/poe2_production_Config.ini 語言設定。');
     }
-    indexAction = 'kept-newer-steam-index';
-    log('偵測到 Steam 已更新或重驗過 Bundles2/_.index.bin，保留新版索引不予回退，僅清理殘留疊加封包與語言設定。');
-  }
 
-  if (existsSync(paths.overlayDir)) {
-    rmSync(paths.overlayDir, { recursive: true, force: true });
-    log(`已移除疊加封包目錄 ${paths.overlayDir}`);
-  }
+    rmSync(paths.backupDir, { recursive: true, force: true });
+    log('已清理備份目錄，遊戲目錄已還原。');
+    return { indexAction, configRestored };
+  });
 
-  const configRestored = restoreConfigLanguage(paths.configIniPath, state.configLanguageBefore);
-  if (configRestored) {
-    log('已還原 Preferences/poe2_production_Config.ini 語言設定。');
-  }
-
-  rmSync(paths.backupDir, { recursive: true, force: true });
-  log('已清理備份目錄，遊戲目錄已還原。');
   if (launch) launchSteamGame();
-  return { indexAction, configRestored };
+  return result;
 }
