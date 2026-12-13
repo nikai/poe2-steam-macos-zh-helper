@@ -45,6 +45,16 @@ export function readSteamManifest(gameDir) {
   };
 }
 
+export function assertSteamNotUpdating(gameDir) {
+  const manifest = readSteamManifest(gameDir);
+  if (!manifest || !manifest.stateFlags) return;
+  if (manifest.stateFlags !== '4') {
+    throw new Error(
+      `Steam 正在更新或驗證 Path of Exile 2（StateFlags=${manifest.stateFlags}），請等待 Steam 完成後再執行。`,
+    );
+  }
+}
+
 export function assertGameNotRunning(gameDir) {
   const appMacOsPrefix = join(gameDir, STEAM_GAME_APP, 'Contents/MacOS') + '/';
   const output = execFileSync('/bin/ps', ['-axo', 'pid=,comm='], { encoding: 'utf8' });
@@ -158,7 +168,7 @@ export function readConfigLanguageState(iniPath) {
   };
 }
 
-export function setConfigLanguage(iniPath, localeCode) {
+export function planConfigLanguageChange(iniPath, localeCode) {
   if (!LOCALE_VALUE.test(localeCode)) {
     throw new Error(`無效的語言代碼：${localeCode}`);
   }
@@ -184,7 +194,12 @@ export function setConfigLanguage(iniPath, localeCode) {
     snapshot.createdLanguageSection = true;
   }
 
-  writeFileAtomicSync(iniPath, joinIniPreservingStyle(parsed));
+  return { snapshot, content: joinIniPreservingStyle(parsed) };
+}
+
+export function setConfigLanguage(iniPath, localeCode) {
+  const { snapshot, content } = planConfigLanguageChange(iniPath, localeCode);
+  writeFileAtomicSync(iniPath, content);
   return snapshot;
 }
 

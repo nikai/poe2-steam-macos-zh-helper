@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   unlinkSync,
 } from 'node:fs';
@@ -12,8 +13,10 @@ import { basename, join } from 'node:path';
 import { decodeBundle, encodeRawBundle, parseBundleHeader } from './bundle.mjs';
 import {
   assertGameNotRunning,
+  assertSteamNotUpdating,
   DEFAULT_STEAM_GAME_DIR,
   launchSteamGame,
+  planConfigLanguageChange,
   readAppVersion,
   readConfigLanguageState,
   readSteamManifest,
@@ -347,13 +350,22 @@ export function checkStatus(gameDirInput = DEFAULT_STEAM_GAME_DIR, { dryRun = fa
   let plan = null;
   let indexHasOverlayBundle = false;
   if (dryRun || status === 'unpatched' || status === 'steam-updated') {
-    const index = parseIndexFile(indexBuffer);
-    indexHasOverlayBundle = index.bundles.some(b => b.name === OVERLAY_BUNDLE_NAME);
-    if (indexHasOverlayBundle && status !== 'patched') {
-      status = 'unknown-patched';
+    let index;
+    try {
+      index = parseIndexFile(indexBuffer);
+    } catch (error) {
+      if (dryRun) throw error;
+      status = 'corrupt-index';
+      index = null;
     }
-    if (dryRun) {
-      plan = planIndexPatch(paths.bundlesDir, index, { mutate: false });
+    if (index) {
+      indexHasOverlayBundle = index.bundles.some(b => b.name === OVERLAY_BUNDLE_NAME);
+      if (indexHasOverlayBundle && status !== 'patched') {
+        status = 'unknown-patched';
+      }
+      if (dryRun) {
+        plan = planIndexPatch(paths.bundlesDir, index, { mutate: false });
+      }
     }
   }
 
@@ -375,7 +387,7 @@ export function checkStatus(gameDirInput = DEFAULT_STEAM_GAME_DIR, { dryRun = fa
 
 export function applyPatch(
   gameDirInput = DEFAULT_STEAM_GAME_DIR,
-  { launch = false, skipRuntimeChecks = false, log = console.log } = {},
+  { launch = false, skipRuntimeChecks = false, log = console.log, _testHooks = null } = {},
 ) {
   if (!skipRuntimeChecks && process.platform !== 'darwin') {
     throw new Error('此工具僅支援 macOS Steam 版 Path of Exile 2');
@@ -384,6 +396,7 @@ export function applyPatch(
   if (!skipRuntimeChecks) {
     assertGameNotRunning(paths.gameDir);
   }
+  assertSteamNotUpdating(paths.gameDir);
 
   const appVersion = skipRuntimeChecks ? 'test' : readAppVersion(paths.gameDir);
   const steamManifest = readSteamManifest(paths.gameDir);
@@ -391,6 +404,7 @@ export function applyPatch(
   const originalBuffer = readFileSync(paths.indexPath);
   const originalIndexSha256 = sha256Buffer(originalBuffer);
   const existingState = readState(paths.statePath);
+  const existingStateRaw = existingState ? readFileSync(paths.statePath, 'utf8') : null;
 
   if (existingState && originalIndexSha256 === existingState.patchedIndexSha256) {
     const overlayValid =
@@ -400,6 +414,13 @@ export function applyPatch(
       const currentConfig = readConfigLanguageState(paths.configIniPath);
       if (currentConfig.value !== TARGET_LANGUAGE_CODE) {
         setConfigLanguage(paths.configIniPath, TARGET_LANGUAGE_CODE);
+      }
+      if (existingState.commitState !== 'committed') {
+        const finalizedState = { ...existingState, commitState: 'committed' };
+        writeFileAtomicSync(paths.statePath, `${JSON.stringify(finalizedState, null, 2)}\n`);
+        log(`已補完先前中斷的套用狀態（PoE 2 ${appVersion}）。`);
+        if (launch) launchSteamGame();
+        return { alreadyApplied: true, appVersion, state: finalizedState };
       }
       log(`目前 Steam 版 PoE 2 (${appVersion}) 已套用繁中補丁，無需重複修改。`);
       if (launch) launchSteamGame();
@@ -423,6 +444,10 @@ export function applyPatch(
   if (plan.skipped.length > 0) {
     log(`已略過結構不相容的文字表 (${plan.skipped.length})：${plan.skipped.join(', ')}`);
   }
+
+  // Preserve the original pre-first-patch language snapshot when re-applying after a Steam update.
+  const plannedConfig = planConfigLanguageChange(paths.configIniPath, TARGET_LANGUAGE_CODE);
+  const configLanguageBefore = existingState?.configLanguageBefore ?? plannedConfig.snapshot;
 
   // 1. Save verified backup of the original _.index.bin before touching anything.
   mkdirSync(paths.backupDir, { recursive: true });
@@ -472,13 +497,13 @@ export function applyPatch(
   });
 
   const stagedIndexPath = join(paths.bundlesDir, `.poe2-zh-index-${process.pid}-${Date.now()}.tmp`);
-  let patchedIndexSha256;
-  let patchedIndexSize;
+  let state;
+  let indexCommitted = false;
   try {
     writeFileAtomicSync(stagedIndexPath, encodedIndexSegments);
     const stagedBuffer = readFileSync(stagedIndexPath);
-    patchedIndexSha256 = sha256Buffer(stagedBuffer);
-    patchedIndexSize = stagedBuffer.length;
+    const patchedIndexSha256 = sha256Buffer(stagedBuffer);
+    const patchedIndexSize = stagedBuffer.length;
 
     log('正在讀回驗證新版 _.index.bin 與疊加封包...');
     const verifiedIndex = parseIndexFile(stagedBuffer);
@@ -496,51 +521,67 @@ export function applyPatch(
       throw new Error('新版 _.index.bin 讀回驗證未通過，已中止套用（原版檔案未更動）。');
     }
 
-    // 4. Final race check & atomic swap of Bundles2/_.index.bin.
+    // 4. Persist recovery state BEFORE swapping _.index.bin or modifying Config.ini.
+    state = {
+      format: 1,
+      commitState: 'pending',
+      createdAt: new Date().toISOString(),
+      appVersion,
+      steamBuildId: steamManifest?.buildId ?? null,
+      targetLocaleSlot: TARGET_LOCALE_SLOT,
+      targetLanguageCode: TARGET_LANGUAGE_CODE,
+      originalIndexSha256,
+      originalIndexSize: originalBuffer.length,
+      patchedIndexSha256,
+      patchedIndexSize,
+      overlayBundleName: plan.overlayItems.length > 0 ? OVERLAY_BUNDLE_NAME : null,
+      overlaySha256,
+      overlayFileSize,
+      stats: {
+        tables: plan.tables,
+        images: plan.images,
+        uiSettings: plan.uiSettings,
+        descriptions: plan.descriptions,
+        descriptionChanges: plan.descriptionChanges,
+        localizedSegments: plan.localizedSegments,
+        insertedSegments: plan.insertedSegments,
+        fallbackSegments: plan.fallbackSegments,
+        unmatched: plan.unmatched,
+        skipped: plan.skipped,
+      },
+      configLanguageBefore,
+    };
+    writeFileAtomicSync(paths.statePath, `${JSON.stringify(state, null, 2)}\n`);
+
+    // 5. Final race checks immediately before single atomic rename of already-staged index.
+    _testHooks?.beforeIndexCommit?.();
     if (!skipRuntimeChecks) {
       assertGameNotRunning(paths.gameDir);
     }
+    assertSteamNotUpdating(paths.gameDir);
     assertFileUnchanged(paths.indexPath, initialRevision);
-    writeFileAtomicSync(paths.indexPath, stagedBuffer);
+    renameSync(stagedIndexPath, paths.indexPath);
+    indexCommitted = true;
+
     if (sha256File(paths.indexPath) !== patchedIndexSha256) {
       throw new Error('寫入 _.index.bin 後校驗不符');
     }
+  } catch (error) {
+    if (!indexCommitted && existingStateRaw !== null) {
+      try { writeFileAtomicSync(paths.statePath, existingStateRaw); } catch {}
+    }
+    throw error;
   } finally {
     if (existsSync(stagedIndexPath)) {
       try { unlinkSync(stagedIndexPath); } catch {}
     }
   }
 
-  // 5. Switch Preferences/poe2_production_Config.ini to ja-JP and store restore state.
-  const configLanguageBefore = setConfigLanguage(paths.configIniPath, TARGET_LANGUAGE_CODE);
-  const state = {
-    format: 1,
-    createdAt: new Date().toISOString(),
-    appVersion,
-    steamBuildId: steamManifest?.buildId ?? null,
-    targetLocaleSlot: TARGET_LOCALE_SLOT,
-    targetLanguageCode: TARGET_LANGUAGE_CODE,
-    originalIndexSha256,
-    originalIndexSize: originalBuffer.length,
-    patchedIndexSha256,
-    patchedIndexSize,
-    overlayBundleName: plan.overlayItems.length > 0 ? OVERLAY_BUNDLE_NAME : null,
-    overlaySha256,
-    overlayFileSize,
-    stats: {
-      tables: plan.tables,
-      images: plan.images,
-      uiSettings: plan.uiSettings,
-      descriptions: plan.descriptions,
-      descriptionChanges: plan.descriptionChanges,
-      localizedSegments: plan.localizedSegments,
-      insertedSegments: plan.insertedSegments,
-      fallbackSegments: plan.fallbackSegments,
-      unmatched: plan.unmatched,
-      skipped: plan.skipped,
-    },
-    configLanguageBefore,
-  };
+  // 6. Switch Preferences/poe2_production_Config.ini to ja-JP and finalize state.
+  _testHooks?.afterIndexCommit?.();
+  writeFileAtomicSync(paths.configIniPath, plannedConfig.content);
+  _testHooks?.beforeStateFinalize?.();
+  state = { ...state, commitState: 'committed' };
   writeFileAtomicSync(paths.statePath, `${JSON.stringify(state, null, 2)}\n`);
 
   log(`繁中補丁套用完成！原版索引已備份至 ${paths.backupIndexPath}`);
@@ -551,7 +592,7 @@ export function applyPatch(
 
 export function restorePatch(
   gameDirInput = DEFAULT_STEAM_GAME_DIR,
-  { launch = false, skipRuntimeChecks = false, log = console.log } = {},
+  { launch = false, skipRuntimeChecks = false, log = console.log, _testHooks = null } = {},
 ) {
   if (!skipRuntimeChecks && process.platform !== 'darwin') {
     throw new Error('此工具僅支援 macOS Steam 版 Path of Exile 2');
@@ -560,13 +601,16 @@ export function restorePatch(
   if (!skipRuntimeChecks) {
     assertGameNotRunning(paths.gameDir);
   }
+  assertSteamNotUpdating(paths.gameDir);
 
   const state = readState(paths.statePath);
   if (!state) {
     throw new Error(`找不到補丁備份紀錄（${paths.statePath}）。若需要重置，請使用 Steam「驗證遊戲檔案完整性」。`);
   }
 
-  const currentIndexSha256 = sha256File(paths.indexPath);
+  const initialRevision = fileRevision(paths.indexPath);
+  const currentIndexBuffer = readFileSync(paths.indexPath);
+  const currentIndexSha256 = sha256Buffer(currentIndexBuffer);
   let indexAction = 'unchanged';
 
   if (currentIndexSha256 === state.patchedIndexSha256) {
@@ -578,16 +622,48 @@ export function restorePatch(
     if (backupSha !== state.originalIndexSha256) {
       throw new Error('原版索引備份檔校驗不符，已停止還原以避免覆蓋損毀資料。');
     }
-    writeFileAtomicSync(paths.indexPath, backupBuffer);
-    if (sha256File(paths.indexPath) !== state.originalIndexSha256) {
-      throw new Error('還原 _.index.bin 後校驗不符');
+
+    const stagedRestorePath = join(paths.bundlesDir, `.poe2-zh-restore-${process.pid}-${Date.now()}.tmp`);
+    try {
+      writeFileAtomicSync(stagedRestorePath, backupBuffer);
+      if (sha256File(stagedRestorePath) !== state.originalIndexSha256) {
+        throw new Error('還原暫存檔校驗不符');
+      }
+      _testHooks?.beforeRestoreCommit?.();
+      if (!skipRuntimeChecks) {
+        assertGameNotRunning(paths.gameDir);
+      }
+      assertSteamNotUpdating(paths.gameDir);
+      assertFileUnchanged(paths.indexPath, initialRevision);
+      renameSync(stagedRestorePath, paths.indexPath);
+      if (sha256File(paths.indexPath) !== state.originalIndexSha256) {
+        throw new Error('還原 _.index.bin 後校驗不符');
+      }
+    } finally {
+      if (existsSync(stagedRestorePath)) {
+        try { unlinkSync(stagedRestorePath); } catch {}
+      }
     }
+
     indexAction = 'restored';
     log('已逐字節還原原版 Bundles2/_.index.bin。');
   } else if (currentIndexSha256 === state.originalIndexSha256) {
     indexAction = 'already-original';
     log('Bundles2/_.index.bin 已是原版內容，略過覆蓋。');
   } else {
+    let parsedCurrent;
+    try {
+      parsedCurrent = parseIndexFile(currentIndexBuffer);
+    } catch {
+      throw new Error(
+        '目前的 _.index.bin 無法解析且與備份紀錄不符，為避免破壞遊戲檔案，已保留疊加封包與備份。請使用 Steam「驗證遊戲檔案完整性」。',
+      );
+    }
+    if (parsedCurrent.bundles.some(b => b.name === OVERLAY_BUNDLE_NAME)) {
+      throw new Error(
+        '目前的 _.index.bin 雜湊與備份紀錄不符，但仍引用補丁疊加封包，無法安全自動清理。已保留現有檔案與備份，請使用 Steam「驗證遊戲檔案完整性」。',
+      );
+    }
     indexAction = 'kept-newer-steam-index';
     log('偵測到 Steam 已更新或重驗過 Bundles2/_.index.bin，保留新版索引不予回退，僅清理殘留疊加封包與語言設定。');
   }

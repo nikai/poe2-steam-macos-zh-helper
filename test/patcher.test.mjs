@@ -39,18 +39,24 @@ function buildPathBlock(paths) {
   return Buffer.concat(parts);
 }
 
-function createSyntheticSteamGameDir() {
-  const root = mkdtempSync(join(tmpdir(), 'poe2-steam-fixture-'));
+function createSyntheticSteamGameDir({ initialConfig = '\ufeff[DISPLAY]\r\nfullscreen=true\r\n', steamStateFlags = null } = {}) {
+  const outer = mkdtempSync(join(tmpdir(), 'poe2-steam-fixture-'));
+  const steamAppsDir = join(outer, 'steamapps');
+  const root = join(steamAppsDir, 'common', 'Path of Exile 2');
   const bundlesDir = join(root, 'Bundles2');
   const prefsDir = join(root, 'Preferences');
   mkdirSync(bundlesDir, { recursive: true });
   mkdirSync(prefsDir, { recursive: true });
 
-  writeFileSync(
-    join(prefsDir, 'poe2_production_Config.ini'),
-    '\ufeff[DISPLAY]\r\nfullscreen=true\r\n',
-    'utf8',
-  );
+  if (steamStateFlags !== null) {
+    writeFileSync(
+      join(steamAppsDir, 'appmanifest_2694490.acf'),
+      `"AppState"\n{\n\t"appid"\t\t"2694490"\n\t"StateFlags"\t\t"${steamStateFlags}"\n\t"buildid"\t\t"27347227"\n\t"UserConfig"\n\t{\n\t\t"language"\t\t"english"\n\t}\n}\n`,
+      'utf8',
+    );
+  }
+
+  writeFileSync(join(prefsDir, 'poe2_production_Config.ini'), initialConfig, 'utf8');
 
   const assets = [
     {
@@ -150,7 +156,7 @@ function createSyntheticSteamGameDir() {
   const indexRaw = Buffer.concat([bundleSection, fileCountBuf, filesBuf, dirCountBuf, dirEntry, encodedPaths]);
   writeFileSync(join(bundlesDir, '_.index.bin'), Buffer.concat(encodeRawBundle(indexRaw, { chunkSize: 1024 })));
 
-  return root;
+  return { outer, gameDir: root, steamAppsDir };
 }
 
 test('isCompatibleDatcl64Table detects mismatched keys', () => {
@@ -162,7 +168,7 @@ test('isCompatibleDatcl64Table detects mismatched keys', () => {
 });
 
 test('applyPatch and restorePatch end-to-end on synthetic Steam Bundles2 fixture', () => {
-  const gameDir = createSyntheticSteamGameDir();
+  const { outer, gameDir } = createSyntheticSteamGameDir({ steamStateFlags: '4' });
   try {
     const indexPath = join(gameDir, 'Bundles2/_.index.bin');
     const baseBundlePath = join(gameDir, 'Bundles2/Base.bundle.bin');
@@ -182,6 +188,7 @@ test('applyPatch and restorePatch end-to-end on synthetic Steam Bundles2 fixture
     // Apply patch
     const applyRes = applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
     assert.equal(applyRes.alreadyApplied, false);
+    assert.equal(applyRes.state.commitState, 'committed');
     assert.equal(sha256File(baseBundlePath), origBaseBundleSha, 'Original .bundle.bin must never be modified');
     assert.notEqual(sha256File(indexPath), origIndexSha);
 
@@ -213,17 +220,183 @@ test('applyPatch and restorePatch end-to-end on synthetic Steam Bundles2 fixture
     assert.equal(existsSync(overlayPath), false);
     assert.equal(readFileSync(configPath, 'utf8'), origConfig);
   } finally {
-    rmSync(gameDir, { recursive: true, force: true });
+    rmSync(outer, { recursive: true, force: true });
   }
 });
 
-test('restorePatch does not overwrite a newer Steam-updated _.index.bin', () => {
-  const gameDir = createSyntheticSteamGameDir();
+test('apply -> Steam update -> apply -> restore preserves original language (unset and existing)', () => {
+  for (const [label, initialConfig] of [
+    ['no-language-key', '\ufeff[DISPLAY]\r\nfullscreen=true\r\n'],
+    ['existing-en-key', '\ufeff[LANGUAGE]\r\nlanguage=en\r\n[DISPLAY]\r\nfullscreen=true\r\n'],
+  ]) {
+    const { outer, gameDir } = createSyntheticSteamGameDir({ initialConfig, steamStateFlags: '4' });
+    try {
+      const indexPath = join(gameDir, 'Bundles2/_.index.bin');
+      const configPath = join(gameDir, 'Preferences/poe2_production_Config.ini');
+
+      // 1. Initial apply
+      applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+      assert.ok(readFileSync(configPath, 'utf8').includes('language=ja-JP'), label);
+
+      // 2. Simulate Steam updating _.index.bin (clean new index without overlay)
+      const origBackup = readFileSync(join(gameDir, '.poe2-steam-zh-backup/_.index.bin.orig'));
+      const decodedOrig = decodeBundle(origBackup);
+      const steamUpdatedIndex = Buffer.concat(encodeRawBundle(decodedOrig.data, { chunkSize: 512 }));
+      writeFileSync(indexPath, steamUpdatedIndex);
+      const steamUpdatedSha = sha256File(indexPath);
+
+      // 3. Re-apply after Steam update
+      const reapplyRes = applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+      assert.equal(reapplyRes.alreadyApplied, false, label);
+      assert.equal(reapplyRes.state.originalIndexSha256, steamUpdatedSha, label);
+      assert.ok(readFileSync(configPath, 'utf8').includes('language=ja-JP'), label);
+
+      // 4. Restore must restore the Steam-updated original index AND the pre-first-patch language
+      const restoreRes = restorePatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+      assert.equal(restoreRes.indexAction, 'restored', label);
+      assert.equal(sha256File(indexPath), steamUpdatedSha, label);
+      assert.equal(readFileSync(configPath, 'utf8'), initialConfig, `${label}: original config must be restored`);
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
+  }
+});
+
+test('restorePatch recovers cleanly after interrupted apply (after index swap or before state finalize)', () => {
+  for (const hookName of ['afterIndexCommit', 'beforeStateFinalize']) {
+    const { outer, gameDir } = createSyntheticSteamGameDir({
+      initialConfig: '\ufeff[LANGUAGE]\r\nlanguage=en\r\n',
+      steamStateFlags: '4',
+    });
+    try {
+      const indexPath = join(gameDir, 'Bundles2/_.index.bin');
+      const configPath = join(gameDir, 'Preferences/poe2_production_Config.ini');
+      const origIndexSha = sha256File(indexPath);
+      const origConfig = readFileSync(configPath, 'utf8');
+
+      assert.throws(
+        () =>
+          applyPatch(gameDir, {
+            skipRuntimeChecks: true,
+            log: () => {},
+            _testHooks: {
+              [hookName]: () => {
+                throw new Error(`simulated failure at ${hookName}`);
+              },
+            },
+          }),
+        new RegExp(`simulated failure at ${hookName}`),
+      );
+
+      // Even though apply failed after index swap, restore must recover completely
+      const restoreRes = restorePatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+      assert.equal(restoreRes.indexAction, 'restored');
+      assert.equal(sha256File(indexPath), origIndexSha);
+      assert.equal(readFileSync(configPath, 'utf8'), origConfig);
+      assert.equal(existsSync(join(gameDir, 'Bundles2/_poe2_zh_hant')), false);
+      assert.equal(existsSync(join(gameDir, '.poe2-steam-zh-backup')), false);
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
+  }
+});
+
+test('applyPatch and restorePatch abort if _.index.bin changes right before final rename', () => {
+  // 1. Race during applyPatch
+  {
+    const { outer, gameDir } = createSyntheticSteamGameDir({ steamStateFlags: '4' });
+    try {
+      const indexPath = join(gameDir, 'Bundles2/_.index.bin');
+      const origDecoded = decodeBundle(readFileSync(indexPath)).data;
+      const concurrentSteamIndex = Buffer.concat(encodeRawBundle(origDecoded, { chunkSize: 512 }));
+      let concurrentSha = null;
+
+      assert.throws(
+        () =>
+          applyPatch(gameDir, {
+            skipRuntimeChecks: true,
+            log: () => {},
+            _testHooks: {
+              beforeIndexCommit: () => {
+                writeFileSync(indexPath, concurrentSteamIndex);
+                concurrentSha = sha256File(indexPath);
+              },
+            },
+          }),
+        /變動/,
+      );
+      assert.equal(sha256File(indexPath), concurrentSha, 'Concurrent Steam update must not be overwritten by apply');
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Race during restorePatch
+  {
+    const { outer, gameDir } = createSyntheticSteamGameDir({ steamStateFlags: '4' });
+    try {
+      const indexPath = join(gameDir, 'Bundles2/_.index.bin');
+      const origDecoded = decodeBundle(readFileSync(indexPath)).data;
+      applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+
+      const concurrentSteamIndex = Buffer.concat(encodeRawBundle(origDecoded, { chunkSize: 512 }));
+      let concurrentSha = null;
+
+      assert.throws(
+        () =>
+          restorePatch(gameDir, {
+            skipRuntimeChecks: true,
+            log: () => {},
+            _testHooks: {
+              beforeRestoreCommit: () => {
+                writeFileSync(indexPath, concurrentSteamIndex);
+                concurrentSha = sha256File(indexPath);
+              },
+            },
+          }),
+        /變動/,
+      );
+      assert.equal(sha256File(indexPath), concurrentSha, 'Concurrent Steam update must not be overwritten by restore');
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
+  }
+});
+
+test('applyPatch and restorePatch refuse when Steam manifest indicates active update', () => {
+  const { outer, gameDir, steamAppsDir } = createSyntheticSteamGameDir({ steamStateFlags: '1026' });
+  try {
+    assert.throws(
+      () => applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} }),
+      /StateFlags=1026/,
+    );
+    // Mark installed, apply, then set updating flag and verify restore refuses
+    writeFileSync(
+      join(steamAppsDir, 'appmanifest_2694490.acf'),
+      '"AppState"\n{\n\t"appid"\t\t"2694490"\n\t"StateFlags"\t\t"4"\n}\n',
+      'utf8',
+    );
+    applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+    writeFileSync(
+      join(steamAppsDir, 'appmanifest_2694490.acf'),
+      '"AppState"\n{\n\t"appid"\t\t"2694490"\n\t"StateFlags"\t\t"1026"\n}\n',
+      'utf8',
+    );
+    assert.throws(
+      () => restorePatch(gameDir, { skipRuntimeChecks: true, log: () => {} }),
+      /StateFlags=1026/,
+    );
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
+  }
+});
+
+test('restorePatch does not overwrite a newer clean Steam-updated _.index.bin', () => {
+  const { outer, gameDir } = createSyntheticSteamGameDir({ steamStateFlags: '4' });
   try {
     const indexPath = join(gameDir, 'Bundles2/_.index.bin');
     applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
 
-    // Simulate Steam updating _.index.bin with a valid newly built bundle (different chunkSize -> different bytes/hash)
     const origBackup = readFileSync(join(gameDir, '.poe2-steam-zh-backup/_.index.bin.orig'));
     const decodedOrig = decodeBundle(origBackup);
     const simulatedNewIndex = Buffer.concat(encodeRawBundle(decodedOrig.data, { chunkSize: 512 }));
@@ -238,6 +411,57 @@ test('restorePatch does not overwrite a newer Steam-updated _.index.bin', () => 
     assert.equal(sha256File(indexPath), newerSha, 'Newer Steam index must not be overwritten');
     assert.equal(existsSync(join(gameDir, 'Bundles2/_poe2_zh_hant')), false);
   } finally {
-    rmSync(gameDir, { recursive: true, force: true });
+    rmSync(outer, { recursive: true, force: true });
+  }
+});
+
+test('restorePatch refuses to delete overlay when unknown _.index.bin still references overlay or is corrupt', () => {
+  // 1. Re-encoded patched index (hash changed, still references _poe2_zh_hant/patch)
+  {
+    const { outer, gameDir } = createSyntheticSteamGameDir({ steamStateFlags: '4' });
+    try {
+      const indexPath = join(gameDir, 'Bundles2/_.index.bin');
+      const overlayPath = join(gameDir, 'Bundles2/_poe2_zh_hant/patch.bundle.bin');
+      applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+
+      const decodedPatched = decodeBundle(readFileSync(indexPath)).data;
+      const reencodedPatched = Buffer.concat(encodeRawBundle(decodedPatched, { chunkSize: 512 }));
+      writeFileSync(indexPath, reencodedPatched);
+
+      const status = checkStatus(gameDir, { dryRun: false, readVersion: false });
+      assert.equal(status.status, 'unknown-patched');
+
+      assert.throws(
+        () => restorePatch(gameDir, { skipRuntimeChecks: true, log: () => {} }),
+        /仍引用補丁疊加封包/,
+      );
+      assert.equal(existsSync(overlayPath), true, 'Overlay must be preserved when index still references it');
+      assert.equal(existsSync(join(gameDir, '.poe2-steam-zh-backup/state.json')), true, 'Backup state must be preserved');
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Unparseable/corrupt unknown index
+  {
+    const { outer, gameDir } = createSyntheticSteamGameDir({ steamStateFlags: '4' });
+    try {
+      const indexPath = join(gameDir, 'Bundles2/_.index.bin');
+      const overlayPath = join(gameDir, 'Bundles2/_poe2_zh_hant/patch.bundle.bin');
+      applyPatch(gameDir, { skipRuntimeChecks: true, log: () => {} });
+
+      writeFileSync(indexPath, Buffer.from('CORRUPT-INDEX-DATA'));
+      const status = checkStatus(gameDir, { dryRun: false, readVersion: false });
+      assert.equal(status.status, 'corrupt-index');
+
+      assert.throws(
+        () => restorePatch(gameDir, { skipRuntimeChecks: true, log: () => {} }),
+        /無法解析/,
+      );
+      assert.equal(existsSync(overlayPath), true);
+      assert.equal(existsSync(join(gameDir, '.poe2-steam-zh-backup/state.json')), true);
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
   }
 });
