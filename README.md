@@ -57,9 +57,18 @@ node src/cli.mjs check --game-dir "/path/to/Path of Exile 2"
 - `繁中套用並啟動.command`
 - `還原英文並啟動.command`
 
+若透過瀏覽器下載 ZIP，首次雙擊若被 macOS 擋下，請到「系統設定 → 隱私權與安全性」按「強制打開」一次；任一啟動腳本成功執行後會順手解除兩個 `.command` 腳本的 `com.apple.quarantine` 標記，另一支不需再次核准。
+
 ## 遊戲更新後怎麼辦
 
-Steam 更新《Path of Exile 2》後會自動覆蓋 `Bundles2/_.index.bin`。等待更新完成並關閉遊戲後，重新執行一次 `npm run apply`（或雙擊 `繁中套用並啟動.command`）即可基於新版索引重新套用；若想回到純淨狀態，執行 `npm run restore` 或在 Steam 使用「驗證遊戲檔案完整性」。
+Steam 更新《Path of Exile 2》後會自動覆蓋 `Bundles2/_.index.bin`。等待更新完成並關閉遊戲後，重新執行一次 `npm run apply`（或雙擊 `繁中套用並啟動.command`）即可基於新版索引重新套用，同時保留首次套用前的原始語言設定；若想回到純淨狀態，執行 `npm run restore` 或在 Steam 使用「驗證遊戲檔案完整性」。
+
+## 已實測版本（Steam macOS 國際版）
+
+| 日期 | 客戶端版本 (`CFBundleVersion`) | Steam `buildid` | 配對結果 | 備註 |
+|---|---|---|---|---|
+| 2026-12-13 | `333749` | `27347227` | 文字表 237、圖片 116、UI 字體設定 1、`.csd` 792/849（21538 段繁中，0 略過） | 首次實機驗收繁中套用與英文還原 |
+| 2026-12-16 | `334252` | `27404403` | 文字表 237、圖片 116、UI 字體設定 1、`.csd` 793/849（21549 段繁中，0 略過） | 實機驗證自 `333749` 經 Steam 更新後重打並保留原始語言快照 |
 
 ## 測試
 

@@ -492,7 +492,7 @@ export function applyPatch(
 
     const plan = planIndexPatch(paths.bundlesDir, index, { mutate: true });
     log(
-      `已配對 ${plan.tables} 張繁中文字表、${plan.images} 個圖片資源、${plan.uiSettings} 份繁中 UI 字体設定，以及 ${plan.descriptionChanges}/${plan.descriptions} 個 .csd 說明檔（${plan.localizedSegments} 段官方繁中）。`,
+      `已配對 ${plan.tables} 張繁中文字表、${plan.images} 個圖片資源、${plan.uiSettings} 份繁中 UI 字體設定，以及 ${plan.descriptionChanges}/${plan.descriptions} 個 .csd 說明檔（${plan.localizedSegments} 段官方繁中）。`,
     );
     if (plan.skipped.length > 0) {
       log(`已略過結構不相容的文字表 (${plan.skipped.length})：${plan.skipped.join(', ')}`);

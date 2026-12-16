@@ -23,4 +23,12 @@ if [[ ! -d "$script_dir/node_modules/ooz-wasm" ]]; then
   exit 1
 fi
 
+for launcher in \
+  "$script_dir/繁中套用並啟動.command" \
+  "$script_dir/還原英文並啟動.command"; do
+  if [[ -f "$launcher" ]]; then
+    /usr/bin/xattr -d com.apple.quarantine "$launcher" >/dev/null 2>&1 || true
+  fi
+done
+
 exec "$node_bin" "$script_dir/src/cli.mjs" apply --launch "$@"
